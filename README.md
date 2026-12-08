@@ -74,6 +74,7 @@ All official Pocket TTS checkpoints are supported, but accuracy differs between 
 | English 2026-09 2 | L3H8+L2H0 | 14,519 | 0.096% | 4,811 | 41.31 ms |
 | English 2026-09 24L | L14H10+L17H11+L15H4 | 14,522 | 0.055% | 4,834 | 46.01 ms |
 | English 2026-10 | L3H8+L2H0 | 14,465 | 0.097% | 4,840 | 41.05 ms |
+| English 2026-10 wer rl | L3H8+L2H0 | 14,469 | 0.014% | 4,771 | 44.09 ms |
 | English 2m 2026-10 | L5H2+L2H2+L3H2 | 14,516 | 0.000% | 4,775 | 58.25 ms |
 | English 2m refl 2026-10 | L5H2+L2H2+L3H2 | 14,439 | 0.000% | 4,747 | 58.05 ms |
 | English 7m 2026-10 | L2H7+L2H5+L5H2 | 14,603 | 0.014% | 4,819 | 60.38 ms |
