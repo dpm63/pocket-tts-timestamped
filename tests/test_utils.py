@@ -39,10 +39,11 @@ def test_shipped_configs_sample_at_the_tuned_temperature(config_path: Path):
 @pytest.mark.parametrize(
     "language, revision",
     [
-        ("english", "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"),
-        ("english_2026-09_2", "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"),
-        ("english_2026-10", "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"),
-        ("french", "a7056f505a4a8ca72d8b5fb1440071d6f1a35739"),
+        ("english", "0fc18535ef60b43603130f82832a2b6dbbe6b04b"),
+        ("english_2026-09_2", "0fc18535ef60b43603130f82832a2b6dbbe6b04b"),
+        ("english_2026-10", "0fc18535ef60b43603130f82832a2b6dbbe6b04b"),
+        ("english_2026-10_wer_rl", "0fc18535ef60b43603130f82832a2b6dbbe6b04b"),
+        ("french", "0fc18535ef60b43603130f82832a2b6dbbe6b04b"),
     ],
 )
 def test_predefined_voices_match_checkpoint_revisions(language: str, revision: str):

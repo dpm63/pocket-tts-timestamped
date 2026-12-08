@@ -375,12 +375,12 @@ class TTSModel(nn.Module):
                 the `config` argument. Available options
                 are `"english_2026-01"`, `"english_2026-04"`, `"english_2026-04_24l"`,
                 `"english_2026-09"`, `"english_2026-09_2"`, `"english_2026-09_24l"`,
-                `"english_2026-10"`, `"english_drifting_26-09"`, `"english_18m_2026-10"`,
-                `"english_18m_refl_2026-10"`, `"english_7m_2026-10"`, `"english_7m_refl_2026-10"`,
-                `"english_2m_2026-10"`, `"english_2m_refl_2026-10"`, `"english"`, `"french"`,
-                `"french_24l"`, `"dutch"`, `"dutch_24l"`, `"german"`, `"german_24l"`,
-                `"italian"`, `"italian_24l"`, `"portuguese"`, `"portuguese_24l"`, `"spanish"`,
-                `"spanish_24l"`.
+                `"english_2026-10"`, `"english_2026-10_wer_rl"`, `"english_drifting_26-09"`,
+                `"english_18m_2026-10"`, `"english_18m_refl_2026-10"`, `"english_7m_2026-10"`,
+                `"english_7m_refl_2026-10"`, `"english_2m_2026-10"`, `"english_2m_refl_2026-10"`,
+                `"english"`, `"french"`, `"french_24l"`, `"dutch"`, `"dutch_24l"`, `"german"`,
+                `"german_24l"`, `"italian"`, `"italian_24l"`, `"portuguese"`, `"portuguese_24l"`,
+                `"spanish"`, `"spanish_24l"`.
                 If neither `config` nor `language` is provided, defaults to `"english"`,
                 the same model as `"english_2026-10"`.
             config: A path to a custom YAML config file: a local path, an `https://`
