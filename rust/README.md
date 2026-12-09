@@ -23,6 +23,8 @@ not.
 ## Differences with the Python CLI
 
 - Runs on the CPU only (`--device cpu`), and `--quantize` uses xn's int8 weights.
+- `generate --timestamps-path words.json` also writes when each word starts and ends (see
+  below), which the Python CLI does not.
 
 - `serve --reload` is accepted and ignored. The server answers `/`, `/health` and `/tts` as the
   Python one does, without FastAPI's `/docs`.
@@ -34,9 +36,20 @@ not.
 ## Word timestamps
 
 The library reports when each word starts and ends, alongside the audio, as the Python package
-does; the `generate` and `serve` commands do not output them yet. They need a config with
-`timestamp_heads`, as all the bundled ones have. The configs are embedded from
-`pocket_tts_timestamped/config`, the same files the Python package reads.
+does. They need a config with `timestamp_heads`, as all the bundled ones have. The configs are
+embedded from `pocket_tts_timestamped/config`, the same files the Python package reads.
+
+From the command line, `generate --timestamps-path words.json` writes them as a JSON array, in
+seconds, next to the audio (`-` writes to stdout):
+
+```json
+[
+  { "word": "Hello", "word_index": 0, "start_time": 0.16, "end_time": 0.48 },
+  { "word": "world", "word_index": 1, "start_time": 0.48, "end_time": 0.8 }
+]
+```
+
+`serve` does not report them yet. In the library:
 
 ```rust,ignore
 use pocket_tts_timestamped::timestamps::TimestampEvent;

@@ -1,25 +1,16 @@
-//! `pocket-tts` without Python: the `generate`, `serve` and `export-voice` commands of the
-//! Python package's CLI (`pocket_tts/main.py`), with the same options and defaults.
+//! `pocket-tts-timestamped` without Python: the `generate`, `serve` and `export-voice` commands
+//! of the Python package's CLI (`pocket_tts_timestamped/main.py`), with the same options and
+//! defaults, on the library of this crate.
 
-mod audio;
-mod config;
-mod defaults;
-mod download;
-mod logging;
-mod model;
-mod rng;
 mod server;
-mod text;
-mod timestamps;
-mod tokenizer;
-mod tracked;
-mod weights;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use config::Config;
-use model::CpuBackend;
-use model::{LoadOptions, TtsModel, VoiceState};
+use pocket_tts_timestamped::config::Config;
+use pocket_tts_timestamped::model::{CpuBackend, LoadOptions, TtsModel, VoiceState};
+use pocket_tts_timestamped::timestamps::TimestampEvent;
+use pocket_tts_timestamped::{audio, defaults, logging};
+use serde::Serialize;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
@@ -127,6 +118,11 @@ struct GenerateArgs {
     /// Output path for generated audio
     #[arg(long, default_value = "./tts_output.wav")]
     output_path: String,
+    /// Also write when each word starts and ends, in seconds, to this JSON file ('-' for
+    /// stdout). Needs a config with timestamp_heads, as the bundled ones have. Not in the Python
+    /// CLI.
+    #[arg(long)]
+    timestamps_path: Option<String>,
     /// Device to use
     #[arg(long, default_value = "cpu")]
     device: String,
@@ -221,6 +217,9 @@ fn generate(args: GenerateArgs) -> Result<ExitCode> {
             "--checkpoint is not supported by this binary: training checkpoints (.pt) need the Python package"
         )
     }
+    if args.output_path == "-" && args.timestamps_path.as_deref() == Some("-") {
+        bail!("--output-path and --timestamps-path cannot both be stdout ('-')")
+    }
     if args.device != "cpu" {
         bail!(
             "this binary runs on the cpu only, got --device {}",
@@ -251,6 +250,10 @@ fn generate_with<Q: CpuBackend>(
     options: &LoadOptions,
 ) -> Result<()> {
     let model: TtsModel<Q> = load_model(args.language.as_deref(), args.config.as_deref(), options)?;
+    // Fail before writing any audio.
+    if args.timestamps_path.is_some() && model.config.timestamp_heads.is_none() {
+        bail!("--timestamps-path needs a config with timestamp_heads, which this one does not have")
+    }
     let voice = args.voice.clone().unwrap_or_else(|| {
         defaults::get_default_voice_for_language(
             args.language.as_deref(),
@@ -263,7 +266,36 @@ fn generate_with<Q: CpuBackend>(
     let (sink, seekable) = audio::open_output(&args.output_path)?;
     let mut writer = audio::StreamingWavWriter::new(sink, model.sample_rate() as u32, seekable);
     writer.write_header_initial()?;
-    {
+    if let Some(timestamps_path) = &args.timestamps_path {
+        let mut words = Vec::new();
+        model.generate_audio_with_timestamps_stream(
+            &voice,
+            text,
+            args.max_tokens,
+            args.frames_after_eos,
+            &AtomicBool::new(false),
+            &mut |event| {
+                match event {
+                    TimestampEvent::Audio { pcm, .. } => writer.write_pcm(pcm)?,
+                    TimestampEvent::WordEnd {
+                        word,
+                        word_index,
+                        start_time,
+                        end_time,
+                        ..
+                    } => words.push(WordRecord {
+                        word: word.to_string(),
+                        word_index,
+                        start_time,
+                        end_time,
+                    }),
+                    TimestampEvent::WordStart { .. } => {}
+                }
+                Ok(())
+            },
+        )?;
+        write_timestamps(timestamps_path, &words)?;
+    } else {
         let mut on_chunk = |pcm: &[f32]| -> Result<()> { Ok(writer.write_pcm(pcm)?) };
         model.generate_audio_stream(
             &voice,
@@ -275,6 +307,29 @@ fn generate_with<Q: CpuBackend>(
         )?;
     }
     writer.finalize()?;
+    Ok(())
+}
+
+/// A word of `--timestamps-path`, with the fields of the Python package's `WordTimestamp`.
+#[derive(Debug, Serialize)]
+struct WordRecord {
+    word: String,
+    word_index: usize,
+    start_time: f64,
+    end_time: f64,
+}
+
+/// Writes the words as a JSON array to `path`, or to stdout for '-'.
+fn write_timestamps(path: &str, words: &[WordRecord]) -> Result<()> {
+    let mut json = serde_json::to_string_pretty(words)?;
+    json.push('\n');
+    if path == "-" {
+        use std::io::Write;
+        std::io::stdout().write_all(json.as_bytes())?;
+    } else {
+        std::fs::write(path, json).with_context(|| format!("cannot write {path}"))?;
+        log::info!("Word timestamps written in {path}");
+    }
     Ok(())
 }
 
