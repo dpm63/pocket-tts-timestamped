@@ -12,6 +12,7 @@ mod server;
 mod text;
 mod timestamps;
 mod tokenizer;
+mod tracked;
 mod weights;
 
 use anyhow::{Context, Result, bail};
@@ -27,7 +28,7 @@ const CONFIG_HELP: &str = "Path to a model config .yaml file: a local path, an h
 
 #[derive(Parser)]
 #[command(
-    name = "pocket-tts",
+    name = "pocket-tts-timestamped",
     version,
     about = "Kyutai Pocket TTS - Text-to-Speech generation tool"
 )]
