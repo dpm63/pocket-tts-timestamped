@@ -11,7 +11,11 @@ import torch
 from torch import nn
 
 import pocket_tts_timestamped.timestamps.alignment as timestamp_alignment
-from pocket_tts_timestamped.models.text_chunking import prepare_text_prompt
+from pocket_tts_timestamped.models.text_chunking import (
+    prepare_text_prompt,
+    prepare_tracked_text_prompt,
+)
+from pocket_tts_timestamped.models.tracked_text import TrackedText
 from pocket_tts_timestamped.models.tts_model import TTSModel, _PreparedTextChunk
 from pocket_tts_timestamped.modules.attention import StreamingMultiheadAttention
 from pocket_tts_timestamped.modules.rope import RotaryEmbedding
@@ -58,6 +62,19 @@ class _SentencePiece022:
         return {"ids": list(range(len(offsets))), "pieces": list(text), "offsets": offsets}
 
 
+def _chunk(source_text, tokenizer, prompt=None):
+    """The timestamp chunk of `source_text` read as one prompt, prepared unless given."""
+    if prompt is None:
+        prompt, _ = prepare_tracked_text_prompt(TrackedText.source(source_text), False, False)
+    return next(build_timestamp_text_chunks(source_text, [prompt], tokenizer))
+
+
+def _split_after_commas(tokenizer, text, max_tokens, pad, **options):
+    """What split_into_best_sentences returns when each clause is a chunk of its own."""
+    prepared, _ = prepare_text_prompt(text, pad, **options)
+    return prepared.strip().replace(", ", ",\n").split("\n")
+
+
 def _units(*values):
     units = []
     word_index = 0
@@ -75,18 +92,15 @@ def _units(*values):
 
 
 def test_text_chunks_preserve_original_words_and_map_punctuation():
-    chunks = build_timestamp_text_chunks(
-        "hello, blue-green world!", ["Hello, blue-green world!"], _SentencePiece021()
-    )
-    assert len(chunks) == 1
-    chunk = chunks[0]
+    chunk = _chunk("hello, blue-green world!", _SentencePiece021())
+    assert chunk.text == "Hello, blue-green world!"
     assert [word.text for word in chunk.words] == ["hello", "blue-green", "world"]
     assert [unit.text for unit in chunk.units if not unit.is_word] == [",", "!"]
     assert torch.all(chunk.token_to_unit.sum(dim=1) <= 1)
 
 
 def test_text_chunks_compare_sentencepiece_byte_offsets_with_utf8_unit_spans():
-    chunk = build_timestamp_text_chunks("ação de", ["ação de"], _SentencePiece022())[0]
+    chunk = _chunk("ação de", _SentencePiece022(), TrackedText.source("ação de"))
 
     assert torch.equal(chunk.token_to_unit[:4], torch.tensor([[1.0, 0.0]] * 4))
     assert torch.equal(chunk.token_to_unit[4], torch.tensor([0.0, 0.0]))
@@ -94,7 +108,7 @@ def test_text_chunks_compare_sentencepiece_byte_offsets_with_utf8_unit_spans():
 
 
 def test_text_chunks_compare_sentencepiece_character_offsets_with_character_unit_spans():
-    chunk = build_timestamp_text_chunks("ação de", ["ação de"], _SentencePiece021())[0]
+    chunk = _chunk("ação de", _SentencePiece021(), TrackedText.source("ação de"))
 
     assert torch.equal(chunk.token_to_unit[:4], torch.tensor([[1.0, 0.0]] * 4))
     assert torch.equal(chunk.token_to_unit[4], torch.tensor([0.0, 0.0]))
@@ -102,7 +116,8 @@ def test_text_chunks_compare_sentencepiece_character_offsets_with_character_unit
 
 
 def test_appended_terminal_punctuation_is_marked_synthetic():
-    chunk = build_timestamp_text_chunks("hello world", ["Hello world."], _SentencePiece021())[0]
+    chunk = _chunk("hello world", _SentencePiece021())
+    assert chunk.text == "Hello world."
     punctuation = [unit for unit in chunk.units if not unit.is_word]
     assert len(punctuation) == 1
     assert punctuation[0].synthetic
@@ -487,11 +502,11 @@ def test_timestamp_generation_forwards_terminal_punctuation_setting(append_termi
             return_value=[chunk.text],
         ) as split_text,
         patch(
-            "pocket_tts_timestamped.models.tts_model.prepare_text_prompt",
-            return_value=(chunk.text, 1),
+            "pocket_tts_timestamped.models.tts_model.prepare_tracked_text_prompt",
+            return_value=(TrackedText.source(chunk.text), 1),
         ) as prepare_text,
         patch(
-            "pocket_tts_timestamped.models.tts_model._iter_timestamp_text_chunks",
+            "pocket_tts_timestamped.models.tts_model.build_timestamp_text_chunks",
             return_value=iter([chunk]),
         ),
     ):
@@ -507,7 +522,10 @@ def test_timestamp_generation_forwards_terminal_punctuation_setting(append_termi
         capitalize_first_letter=True,
         replace_characters={},
     )
-    prepare_text.assert_called_once_with("One", False, False, append_terminal_punctuation, True, {})
+    prepare_text.assert_called_once()
+    prompt, *options = prepare_text.call_args.args
+    assert prompt.text == "One"
+    assert options == [False, False, append_terminal_punctuation, True, {}]
 
 
 def test_chunk_event_offsets_and_global_word_indices():
@@ -546,7 +564,7 @@ def test_chunk_event_offsets_and_global_word_indices():
             return_value=["One.", "Two."],
         ),
         patch(
-            "pocket_tts_timestamped.models.tts_model._iter_timestamp_text_chunks",
+            "pocket_tts_timestamped.models.tts_model.build_timestamp_text_chunks",
             return_value=iter(chunks),
         ),
     ):
@@ -602,7 +620,7 @@ def test_degraded_word_gaps_preserve_audio_and_event_order():
             return_value=[chunk.text],
         ),
         patch(
-            "pocket_tts_timestamped.models.tts_model._iter_timestamp_text_chunks",
+            "pocket_tts_timestamped.models.tts_model.build_timestamp_text_chunks",
             return_value=iter([chunk]),
         ),
     ):
@@ -670,19 +688,19 @@ def spanish_timestamp_model_and_voice_state(spanish_timestamp_model):
 
 
 @pytest.mark.parametrize(
-    ("source_text", "expected_text", "expected_words"),
+    ("source_text", "expected_words"),
     [
-        ("A ﬁne result.", "A fine result.", ("A", "ﬁne", "result")),
-        (unicodedata.normalize("NFD", "Café naïve."), "Café naïve.", ("Cafe\u0301", "nai\u0308ve")),
+        ("A ﬁne result.", ("A", "ﬁne", "result")),
+        (unicodedata.normalize("NFD", "Café naïve."), ("Cafe\u0301", "nai\u0308ve")),
     ],
 )
-def test_timestamp_chunks_use_production_tokenizer_for_canonical_unicode(
-    spanish_timestamp_tokenizer, source_text, expected_text, expected_words
+def test_timestamp_chunks_read_unicode_as_typed_like_ordinary_generation(
+    spanish_timestamp_tokenizer, source_text, expected_words
 ):
-    chunk = build_timestamp_text_chunks(source_text, [source_text], spanish_timestamp_tokenizer)[0]
-    expected_token_ids = spanish_timestamp_tokenizer.encode(chunk.text)
+    chunk = _chunk(source_text, spanish_timestamp_tokenizer)
+    expected_token_ids = spanish_timestamp_tokenizer.encode(source_text)
 
-    assert chunk.text == expected_text
+    assert chunk.text == source_text
     assert chunk.token_to_unit.shape[0] == len(expected_token_ids)
     assert chunk.prepared_tokens is not None
     assert chunk.prepared_tokens[0].tolist() == expected_token_ids
@@ -700,9 +718,11 @@ def test_timestamp_chunks_map_words_capitalized_after_an_opening_quote(
     spanish_timestamp_tokenizer, source_text, expected_words
 ):
     # prepare_text_prompt capitalizes the first letter after opening quotes and brackets.
-    prepared, _ = prepare_text_prompt(source_text, True, False, True, True, {})
-    assert prepared.strip()[1].isupper()
-    chunk = build_timestamp_text_chunks(source_text, [prepared], spanish_timestamp_tokenizer)[0]
+    prepared, _ = prepare_tracked_text_prompt(
+        TrackedText.source(source_text), True, False, True, True, {}
+    )
+    assert prepared.text.strip()[1].isupper()
+    chunk = _chunk(source_text, spanish_timestamp_tokenizer, prepared)
 
     assert chunk.prepared_tokens is not None
     assert chunk.prepared_tokens[0].tolist() == spanish_timestamp_tokenizer.encode(chunk.text)
@@ -719,7 +739,7 @@ def test_timestamp_chunks_support_sentencepiece_model_configs():
         lookup_table.n_bins, lookup_table.tokenizer_path, lookup_table.tokenizer
     )
     text = "Hello there, it's a fine day."
-    chunk = build_timestamp_text_chunks(text, [text], tokenizer)[0]
+    chunk = _chunk(text, tokenizer, TrackedText.source(text))
 
     assert chunk.prepared_tokens is not None
     assert chunk.prepared_tokens[0].tolist() == tokenizer.encode(chunk.text)
@@ -842,7 +862,7 @@ def test_timestamp_mapping_uses_the_same_prepared_chunks_as_ordinary_generation(
     source = "one l’esprit, three four."
     with patch(
         "pocket_tts_timestamped.models.tts_model.split_into_best_sentences",
-        return_value=["one l’esprit,", "three four."],
+        side_effect=_split_after_commas,
     ):
         list(model.generate_audio_stream({}, source))
         list(model.generate_audio_with_timestamps_stream({}, source))
@@ -927,7 +947,7 @@ def test_timestamp_stream_stop_and_cleanup_leave_caller_event_owned_by_caller(mo
     monkeypatch.setattr("pocket_tts_timestamped.models.tts_model.init_states", lambda *a, **k: {})
     monkeypatch.setattr(
         "pocket_tts_timestamped.models.tts_model.split_into_best_sentences",
-        lambda *a, **k: ["one.", "two."],
+        lambda *a, **k: ["One.", "two."],
     )
     stop = threading.Event()
     stream = model.generate_audio_with_timestamps_stream({}, "one. two.", stop=stop)
@@ -966,7 +986,8 @@ def test_timestamp_stream_with_preset_stop_does_not_start_generation(monkeypatch
     nn.Module.__init__(model)
     model.config = SimpleNamespace(timestamp_heads=[])  # ty: ignore[invalid-assignment]
     model.model_recommended_frames_after_eos = None
-    model._prepare_text_chunks = lambda *a: [_PreparedTextChunk("One.", 5)]  # ty: ignore[invalid-assignment]
+    prompt = TrackedText("One.", (0, 1, 2, None))
+    model._prepare_text_chunks = lambda *a, **k: [_PreparedTextChunk(prompt, 5)]  # ty: ignore[invalid-assignment]
     model.flow_lm = SimpleNamespace(  # ty: ignore[invalid-assignment]
         conditioner=SimpleNamespace(tokenizer=_SentencePiece021())
     )
@@ -1040,7 +1061,7 @@ def test_teacher_forced_timestamp_mapping_uses_the_same_prompts_as_ordinary_gene
     source = "one l’esprit, three four, five six."
     with patch(
         "pocket_tts_timestamped.models.tts_model.split_into_best_sentences",
-        return_value=["one l’esprit,", "three four,", "five six."],
+        side_effect=_split_after_commas,
     ):
         list(
             model.generate_audio_stream(

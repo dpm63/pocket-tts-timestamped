@@ -32,9 +32,12 @@ from pocket_tts_timestamped.models.flow_lm import FlowLMModel
 from pocket_tts_timestamped.models.mimi import build_mimi
 from pocket_tts_timestamped.models.model_state import _import_model_state, _is_safetensors_source
 from pocket_tts_timestamped.models.text_chunking import (
-    prepare_text_prompt,
+    prepare_text_prompt,  # noqa: F401 (upstream tests import it from here)
+    prepare_tracked_text_prompt,
     split_into_best_sentences,
+    track_chunks,
 )
+from pocket_tts_timestamped.models.tracked_text import TrackedText
 from pocket_tts_timestamped.modules.stateful_module import (
     ModelState,
     StatefulModule,
@@ -56,8 +59,8 @@ from pocket_tts_timestamped.timestamps.records import (
 )
 from pocket_tts_timestamped.timestamps.text import (
     TimestampTextChunk,
-    _continuation_timestamp_text_chunk,
-    _iter_timestamp_text_chunks,
+    build_timestamp_text_chunks,
+    continuation_timestamp_text_chunk,
 )
 from pocket_tts_timestamped.utils.config import CONFIGS_DIR, Config, load_config
 from pocket_tts_timestamped.utils.utils import (
@@ -86,12 +89,20 @@ ResultQueue = queue.Queue[tuple[str, Any]]
 
 
 class _PreparedTextChunk(NamedTuple):
-    # The chunk on its own, as the model reads it.
-    text: str
+    # The chunk on its own, as the model reads it, tracked back to the input for timestamps.
+    prompt: TrackedText
     frames_after_eos: int
     # With teacher_force_previous_chunk, the previous chunk's text and this one's, prepared
     # together; the chunk is generated from it when the previous chunk's frames are forced.
-    continuation_text: str | None = None
+    continuation: TrackedText | None = None
+
+    @property
+    def text(self) -> str:
+        return self.prompt.text
+
+    @property
+    def continuation_text(self) -> str | None:
+        return None if self.continuation is None else self.continuation.text
 
 
 def _iter_latent_batches(
@@ -916,8 +927,8 @@ class TTSModel(nn.Module):
                 forced_latents=forced,
             )
 
-    def _prepare_text_prompt(self, text: str) -> tuple[str, int]:
-        return prepare_text_prompt(
+    def _prepare_text_prompt(self, text: TrackedText) -> tuple[TrackedText, int]:
+        return prepare_tracked_text_prompt(
             text,
             self.pad_with_spaces_for_short_inputs,
             self.remove_semicolons,
@@ -932,8 +943,13 @@ class TTSModel(nn.Module):
         max_tokens: int | None,
         frames_after_eos: int | None,
         teacher_force_previous_chunk: bool = False,
+        track_origins: bool = False,
     ) -> list[_PreparedTextChunk]:
-        """Prepare each synthesis prompt before tokenization or timestamp mapping."""
+        """Prepare each synthesis prompt before tokenization or timestamp mapping.
+
+        With `track_origins`, the prompts know which input character each of theirs comes from,
+        as word timestamps need; otherwise their characters have no origin.
+        """
         if max_tokens is None:
             max_tokens = (
                 MAX_TOKEN_PER_CHUNK_TEACHER_FORCED
@@ -952,14 +968,28 @@ class TTSModel(nn.Module):
             capitalize_first_letter=self.capitalize_first_letter,
             replace_characters=self.replace_characters,
         )
+        if track_origins:
+            tracked_chunks = track_chunks(
+                text,
+                chunks,
+                self.pad_with_spaces_for_short_inputs,
+                remove_semicolons=self.remove_semicolons,
+                append_terminal_punctuation=self.append_terminal_punctuation,
+                capitalize_first_letter=self.capitalize_first_letter,
+                replace_characters=self.replace_characters,
+            )
+        else:
+            tracked_chunks = [TrackedText.inserted(chunk) for chunk in chunks]
         prepared_chunks = []
-        prev_chunk: str | None = None
-        for chunk in chunks:
+        prev_chunk: TrackedText | None = None
+        for chunk in tracked_chunks:
             # The EOS delay depends on the new chunk only.
             prepared, frames_guess = self._prepare_text_prompt(chunk)
             continuation = None
             if teacher_force_previous_chunk and prev_chunk is not None:
-                continuation, _ = self._prepare_text_prompt(f"{prev_chunk} {chunk}")
+                continuation, _ = self._prepare_text_prompt(
+                    prev_chunk + TrackedText.inserted(" ") + chunk
+                )
             effective_frames = (
                 frames_after_eos if frames_after_eos is not None else frames_guess + 2
             )
@@ -1054,11 +1084,15 @@ class TTSModel(nn.Module):
         if stop is None:
             stop = threading.Event()
         prepared_chunks = self._prepare_text_chunks(
-            text_to_generate, max_tokens, frames_after_eos, teacher_force_previous_chunk
+            text_to_generate,
+            max_tokens,
+            frames_after_eos,
+            teacher_force_previous_chunk,
+            track_origins=True,
         )
         tokenizer = self.flow_lm.conditioner.tokenizer
-        timestamp_chunks = _iter_timestamp_text_chunks(
-            text_to_generate, (chunk.text for chunk in prepared_chunks), tokenizer, best_effort=True
+        timestamp_chunks = build_timestamp_text_chunks(
+            text_to_generate, [chunk.prompt for chunk in prepared_chunks], tokenizer
         )
         time_offset = 0.0
         prev_latents: list[torch.Tensor] = []
@@ -1068,11 +1102,11 @@ class TTSModel(nn.Module):
             if stop.is_set():
                 break
             forced = None
-            if chunk.continuation_text is not None and prev_latents:
+            if chunk.continuation is not None and prev_latents:
                 forced = torch.cat(prev_latents, dim=1)
                 # Only this chunk's words are timed; the previous chunk's text is context.
-                timestamp_chunk = _continuation_timestamp_text_chunk(
-                    timestamp_chunk, chunk.continuation_text, tokenizer
+                timestamp_chunk = continuation_timestamp_text_chunk(
+                    timestamp_chunk, chunk.prompt, chunk.continuation, tokenizer
                 )
             prev_latents = []
             time_offset = yield from self._generate_audio_with_timestamps_short_text(

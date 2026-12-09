@@ -7,6 +7,7 @@ boundaries and regrouped into chunks that fit `max_tokens`.
 import logging
 import re
 
+from pocket_tts_timestamped.models.tracked_text import TrackedText
 from pocket_tts_timestamped.modules.text_conditioner import Tokenizer
 
 logger = logging.getLogger(__name__)
@@ -20,18 +21,38 @@ def prepare_text_prompt(
     capitalize_first_letter: bool = True,
     replace_characters: dict[str, str] | None = None,
 ) -> tuple[str, int]:
+    prepared, frames_after_eos_guess = prepare_tracked_text_prompt(
+        TrackedText.source(text),
+        pad_with_spaces_for_short_inputs,
+        remove_semicolons,
+        append_terminal_punctuation,
+        capitalize_first_letter,
+        replace_characters,
+    )
+    return prepared.text, frames_after_eos_guess
+
+
+def prepare_tracked_text_prompt(
+    text: TrackedText,
+    pad_with_spaces_for_short_inputs: bool,
+    remove_semicolons: bool,
+    append_terminal_punctuation: bool = True,
+    capitalize_first_letter: bool = True,
+    replace_characters: dict[str, str] | None = None,
+) -> tuple[TrackedText, int]:
+    """`prepare_text_prompt`, keeping track of where each prepared character comes from."""
     text = text.strip()
     if replace_characters:
-        text = " ".join(text.translate(str.maketrans(replace_characters)).split())
+        text = text.translate(str.maketrans(replace_characters)).collapse_whitespace()
         # Deleted quotes leave '"Hi?", she said' as 'Hi?, she said', which reads as a sentence end
         # followed by a stray comma; keep the sentence mark only.
-        text = re.sub(r"([.!?\u2026])\s*[,;:]", r"\1", text)
-    if text == "":
+        text = text.sub_with_group(_SENTENCE_MARK_THEN_WEAK_PUNCTUATION, 1)
+    if text.text == "":
         raise ValueError("Text prompt cannot be empty")
     text = text.replace("\n", " ").replace("\r", " ").replace("  ", " ")
     if remove_semicolons:
         text = text.replace(";", ",")
-    number_of_words = len(text.split())
+    number_of_words = len(text.text.split())
     if number_of_words <= 4:
         frames_after_eos_guess = 3
     else:
@@ -42,20 +63,21 @@ def prepare_text_prompt(
     # have case; see Config.capitalize_first_letter.
     if capitalize_first_letter:
         start = len(text) - len(text.lstrip(_OPENERS))
-        if start < len(text) and not text[start].isupper():
-            text = text[:start] + text[start].upper() + text[start + 1 :]
+        if start < len(text) and not text.text[start].isupper():
+            text = text.upper_at(start)
 
     if append_terminal_punctuation:
         text = _ensure_terminal_punctuation(text)
 
     # The model does not perform well when there are very few tokens, so
     # we can add empty spaces at the beginning to increase the token count.
-    if pad_with_spaces_for_short_inputs and len(text.split()) < 5:
-        text = " " * 8 + text
+    if pad_with_spaces_for_short_inputs and len(text.text.split()) < 5:
+        text = TrackedText.inserted(" " * 8) + text
 
     return text, frames_after_eos_guess
 
 
+_SENTENCE_MARK_THEN_WEAK_PUNCTUATION = re.compile(r"([.!?\u2026])\s*[,;:]")
 _TERMINAL_PUNCTUATION = ".!?\u2026"
 # A segment ending on a decimal number, as in "... a fee of $822.95,", "... is 3.14." or, with a
 # decimal comma, "... de 822,95 €,"
@@ -65,7 +87,7 @@ _CLOSERS = "\"'\u201d\u2019)]\u00bb"
 _OPENERS = "\"'\u201c\u2018([\u00ab"
 
 
-def _ensure_terminal_punctuation(text: str) -> str:
+def _ensure_terminal_punctuation(text: TrackedText) -> TrackedText:
     """Make sure the prompt ends with sentence-final punctuation.
 
     The model is trained on sentences that end with a period, a question mark
@@ -79,11 +101,13 @@ def _ensure_terminal_punctuation(text: str) -> str:
     """
     core = text.rstrip(_CLOSERS + " ")
     closers = text[len(core) :].strip()
-    if not core or core[-1] in _TERMINAL_PUNCTUATION:
+    if not core or core.text[-1] in _TERMINAL_PUNCTUATION:
         return text
-    if core[-1] in _WEAK_PUNCTUATION:
-        return core.rstrip(_WEAK_PUNCTUATION + " ") + "." + closers
-    return text + "."
+    if core.text[-1] in _WEAK_PUNCTUATION:
+        # The period stands for the input's punctuation, so it is not an addition.
+        period = TrackedText.inserted(".", core.origins[-1])
+        return core.rstrip(_WEAK_PUNCTUATION + " ") + period + closers
+    return text + TrackedText.inserted(".")
 
 
 # Abbreviations that always precede a name or an example, never end a sentence.
@@ -279,3 +303,97 @@ def split_into_best_sentences(
             )
 
     return chunks
+
+
+def track_chunks(
+    text_to_generate: str,
+    chunks: list[str],
+    pad_with_spaces_for_short_inputs: bool,
+    remove_semicolons: bool,
+    append_terminal_punctuation: bool = True,
+    capitalize_first_letter: bool = True,
+    replace_characters: dict[str, str] | None = None,
+) -> list[TrackedText]:
+    """Track each chunk `split_into_best_sentences` made of `text_to_generate` back to it.
+
+    The chunks are decoded from the tokens of the prepared text, and the tokenizers of the
+    configs decode losslessly, so a chunk is the prepared text's characters in order, its
+    whitespace changed only where segments were joined. Characters a tokenizer decodes
+    differently get no origin, so their words are not timed.
+    """
+    prepared, _ = prepare_tracked_text_prompt(
+        TrackedText.source(text_to_generate),
+        pad_with_spaces_for_short_inputs,
+        remove_semicolons,
+        append_terminal_punctuation,
+        capitalize_first_letter,
+        replace_characters,
+    )
+    prepared = prepared.strip()
+    tracked = []
+    position = 0
+    for chunk in chunks:
+        chunk_text, position = _anchor_chunk(prepared, chunk, position)
+        tracked.append(chunk_text)
+    return tracked
+
+
+# Past a mismatch, how far ahead matching may resume, and how many characters must match then.
+_RESYNC_WINDOW = 16
+_RESYNC_LENGTH = 3
+
+
+def _anchor_chunk(prepared: TrackedText, chunk: str, position: int) -> tuple[TrackedText, int]:
+    """Match `chunk` against `prepared` from `position`; return it tracked, and where it ends.
+
+    Whitespace may differ in length. Past a character that does not match, matching resumes at
+    the nearest place where both texts agree again; the characters skipped have no origin.
+    """
+    text = prepared.text
+    while position < len(text) and text[position].isspace():
+        position += 1
+    if text.startswith(chunk, position):
+        return prepared[position : position + len(chunk)], position + len(chunk)
+
+    origins: list[int | None] = []
+    index = 0
+    while index < len(chunk):
+        if chunk[index].isspace():
+            if position < len(text) and text[position].isspace():
+                origins.append(prepared.origins[position])
+                position += 1
+            else:
+                origins.append(None)
+            index += 1
+            continue
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position < len(text) and text[position] == chunk[index]:
+            origins.append(prepared.origins[position])
+            position += 1
+            index += 1
+            continue
+        skips = _resynchronize(chunk, index, text, position)
+        if skips is None:
+            origins.extend([None] * (len(chunk) - index))
+            break
+        origins.extend([None] * skips[0])
+        index += skips[0]
+        position += skips[1]
+    return TrackedText(chunk, tuple(origins)), position
+
+
+def _resynchronize(chunk: str, index: int, text: str, position: int) -> tuple[int, int] | None:
+    """The fewest characters to skip in `chunk` and `text` for them to agree again."""
+    for distance in range(1, 2 * _RESYNC_WINDOW + 1):
+        for chunk_skip in range(
+            max(0, distance - _RESYNC_WINDOW), min(distance, _RESYNC_WINDOW) + 1
+        ):
+            probe = chunk[index + chunk_skip : index + chunk_skip + _RESYNC_LENGTH]
+            if (
+                probe
+                and not probe[0].isspace()
+                and text.startswith(probe, position + distance - chunk_skip)
+            ):
+                return chunk_skip, distance - chunk_skip
+    return None

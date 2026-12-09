@@ -1,4 +1,5 @@
 # ruff: noqa: ANN001, ANN002, ANN003, ANN201, ANN202, ANN204
+import glob
 import re
 import unicodedata
 from unittest.mock import patch
@@ -6,10 +7,16 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from pocket_tts_timestamped.models.tts_model import split_into_best_sentences
-from pocket_tts_timestamped.modules.text_conditioner import LUTConditioner
+from pocket_tts_timestamped.models.text_chunking import (
+    prepare_text_prompt,
+    prepare_tracked_text_prompt,
+    split_into_best_sentences,
+    track_chunks,
+)
+from pocket_tts_timestamped.models.tracked_text import TrackedText
+from pocket_tts_timestamped.modules.text_conditioner import LUTConditioner, build_tokenizer
 from pocket_tts_timestamped.timestamps import build_timestamp_text_chunks
-from pocket_tts_timestamped.timestamps.text import _iter_timestamp_text_chunks
+from pocket_tts_timestamped.timestamps.text import _chunk_words
 from pocket_tts_timestamped.utils.config import CONFIGS_DIR, load_config
 
 BYTE_PIECE = re.compile(r"<0x[0-9A-F]{2}>")
@@ -21,25 +28,32 @@ def conditioner():
     return LUTConditioner(lookup_table.n_bins, lookup_table.tokenizer_path, dim=1, output_dim=1)
 
 
-def _timestamp_chunks(conditioner, source_text, *, max_tokens=100, remove_semicolons=False):
-    chunks = split_into_best_sentences(
-        conditioner.tokenizer,
-        source_text,
-        max_tokens,
-        pad_with_spaces_for_short_inputs=False,
-        remove_semicolons=remove_semicolons,
-    )
-    return build_timestamp_text_chunks(source_text, chunks, conditioner.tokenizer)
-
-
-def _assert_mapping_contract(
-    conditioner, source_text, expected_words, *, prepared_chunks=None, **kwargs
+def _prompts(
+    tokenizer, source_text, *, max_tokens=100, remove_semicolons=False, replace_characters=None
 ):
-    chunks = (
-        _timestamp_chunks(conditioner, source_text, **kwargs)
-        if prepared_chunks is None
-        else build_timestamp_text_chunks(source_text, prepared_chunks, conditioner.tokenizer)
-    )
+    """The chunk prompts of `source_text`, as TTSModel prepares them."""
+    options = (remove_semicolons, True, True, replace_characters)
+
+    def prepare(text):
+        return prepare_tracked_text_prompt(text, False, *options)[0]
+
+    chunks = split_into_best_sentences(tokenizer, source_text, max_tokens, False, *options)
+    tracked = track_chunks(source_text, chunks, False, *options)
+    prompts = [prepare(chunk) for chunk in tracked]
+    # The timestamp path reads the same prompts as ordinary generation.
+    assert [prompt.text for prompt in prompts] == [
+        prepare_text_prompt(chunk, False, *options)[0] for chunk in chunks
+    ]
+    return prompts
+
+
+def _timestamp_chunks(conditioner, source_text, **kwargs):
+    prompts = _prompts(conditioner.tokenizer, source_text, **kwargs)
+    return list(build_timestamp_text_chunks(source_text, prompts, conditioner.tokenizer))
+
+
+def _assert_mapping_contract(conditioner, source_text, expected_words, **kwargs):
+    chunks = _timestamp_chunks(conditioner, source_text, **kwargs)
     words = [word for chunk in chunks for word in chunk.words]
 
     assert [word.text for word in words] == list(expected_words)
@@ -146,31 +160,17 @@ def test_every_byte_fallback_piece_inside_a_word_is_mapped(conditioner, source_t
     )
 
 
-def test_canonical_equivalents_have_the_same_normalized_mapping(conditioner):
-    nfc_chunks = _assert_mapping_contract(conditioner, "Café naïve.", ("Café", "naïve"))
-    nfd_chunks = _assert_mapping_contract(
-        conditioner, unicodedata.normalize("NFD", "Café naïve."), ("Cafe\u0301", "nai\u0308ve")
-    )
-
-    assert [chunk.text for chunk in nfc_chunks] == [chunk.text for chunk in nfd_chunks]
-    for nfc, nfd in zip(nfc_chunks, nfd_chunks):
-        torch.testing.assert_close(nfc.token_to_unit, nfd.token_to_unit)
-
-
-def test_compatibility_punctuation_from_inside_a_word_stays_in_that_unit(conditioner):
+def test_compatibility_characters_stay_as_typed_in_their_word_unit(conditioner):
     chunk = _assert_mapping_contract(conditioner, "5㈠ test.", ("5㈠", "test"))[0]
     first_word_unit = next(unit for unit in chunk.units if unit.is_word)
-    first_word = first_word_unit.word
 
-    assert first_word is not None
-    assert "5㈠ test."[first_word.begin : first_word.end] == "5㈠"
-    assert chunk.text[first_word_unit.chunk_begin : first_word_unit.chunk_end] == "5(一)"
+    assert chunk.text[first_word_unit.chunk_begin : first_word_unit.chunk_end] == "5㈠"
     assert [unit.text for unit in chunk.units if not unit.is_word] == ["."]
 
 
 @pytest.mark.parametrize(
     ("source_text", "expected_punctuation", "expected_synthetic"),
-    [("hello world", ".", True), ("hello world!", "!", False)],
+    [("hello world", ".", True), ("hello world!", "!", False), ("hello world,", ".", False)],
 )
 def test_only_preparation_added_terminal_punctuation_is_synthetic(
     conditioner, source_text, expected_punctuation, expected_synthetic
@@ -183,12 +183,16 @@ def test_only_preparation_added_terminal_punctuation_is_synthetic(
     ]
 
 
-def test_compatibility_punctuation_can_split_a_source_word_between_chunks(conditioner):
-    chunks = _assert_mapping_contract(
-        conditioner, "A⒚B 10.", ("A⒚", "B", "10"), prepared_chunks=["A19.", "B 10."]
-    )
+def test_a_word_split_between_prompts_is_timed_in_each():
+    source_text = "AB CD."
+    prompts = [TrackedText("A.", (0, None)), TrackedText("B CD.", (1, 2, 3, 4, 5))]
 
-    assert [chunk.text for chunk in chunks] == ["A19.", "B 10."]
+    words = _chunk_words(source_text, prompts)
+
+    assert [[(word.text, word.word_index) for word in chunk] for chunk in words] == [
+        [("A", 0)],
+        [("B", 1), ("CD", 2)],
+    ]
 
 
 def test_compatibility_character_that_normalizes_to_only_a_mark_is_not_a_word(conditioner):
@@ -213,27 +217,36 @@ def test_empty_text_has_the_same_rejection_as_ordinary_preprocessing(conditioner
         _timestamp_chunks(conditioner, source_text)
 
 
-def test_mapping_rejects_prepared_text_from_a_different_source(conditioner):
-    with pytest.raises(ValueError, match="does not match"):
-        build_timestamp_text_chunks("source words", ["Different words."], conditioner.tokenizer)
+def test_a_word_preparation_deletes_keeps_its_index(conditioner):
+    with patch("pocket_tts_timestamped.timestamps.text.logger.warning") as warning:
+        chunks = _timestamp_chunks(conditioner, "one x end.", replace_characters={"x": ""})
 
-
-@pytest.mark.parametrize(
-    "source_text", ["Café naïve.", unicodedata.normalize("NFD", "Café naïve."), "A ﬁne result."]
-)
-def test_common_unicode_mapping_does_not_enter_robust_fallback(conditioner, source_text):
-    chunks = split_into_best_sentences(
-        conditioner.tokenizer,
-        source_text,
-        100,
-        pad_with_spaces_for_short_inputs=False,
-        remove_semicolons=False,
+    assert [(word.text, word.word_index) for word in chunks[0].words] == [("one", 0), ("end", 2)]
+    warning.assert_called_once_with(
+        "Timestamp text mapping omitted %d source word(s); audio generation continues", 1
     )
-    with patch(
-        "pocket_tts_timestamped.timestamps.text._map_source_words_to_chunks",
-        side_effect=AssertionError("robust fallback should not run"),
-    ):
-        assert build_timestamp_text_chunks(source_text, chunks, conditioner.tokenizer)
+
+
+def test_a_character_the_tokenizer_decodes_differently_costs_only_its_own_word(conditioner):
+    # The tokenizer decodes a literal "▁" as a space, so that chunk differs from the input.
+    _assert_mapping_contract(
+        conditioner, "One ▁ two. Three four.", ("One", "two", "Three", "four"), max_tokens=6
+    )
+
+
+def test_unmatched_chunks_lose_their_words_but_keep_their_prompt(conditioner):
+    source_text = "one two. three four."
+    tracked = track_chunks(source_text, ["One two.", "Different words."], False, False)
+
+    assert [origin for origin in tracked[1].origins if origin is not None] == [19]
+    with patch("pocket_tts_timestamped.timestamps.text.logger.warning") as warning:
+        chunks = list(build_timestamp_text_chunks(source_text, tracked, conditioner.tokenizer))
+
+    assert [chunk.text for chunk in chunks] == ["One two.", "Different words."]
+    assert [[word.text for word in chunk.words] for chunk in chunks] == [["one", "two"], []]
+    warning.assert_called_once_with(
+        "Timestamp text mapping omitted %d source word(s); audio generation continues", 2
+    )
 
 
 def test_timestamp_chunk_mapping_tokenizes_later_chunks_lazily(conditioner):
@@ -248,12 +261,13 @@ def test_timestamp_chunk_mapping_tokenizes_later_chunks_lazily(conditioner):
             return self.processor.tokenizer.encode(text, *args, **kwargs)
 
     processor = CountingProcessor(conditioner.tokenizer)
-    iterator = _iter_timestamp_text_chunks("one two", ["One", "two."], processor, best_effort=True)
+    source_text = "one two"
+    prompts = track_chunks(source_text, ["One", "two."], False, False)
+    iterator = build_timestamp_text_chunks(source_text, prompts, processor)
     assert processor.encoded_texts == []
 
     first = next(iterator)
     assert first.text == "One"
-    assert processor.encoded_texts
     assert set(processor.encoded_texts) == {"One"}
 
     second = next(iterator)
@@ -261,26 +275,32 @@ def test_timestamp_chunk_mapping_tokenizes_later_chunks_lazily(conditioner):
     assert "two." in processor.encoded_texts
 
 
-def test_product_mapping_degrades_to_unambiguous_gaps(conditioner):
-    with (
-        patch(
-            "pocket_tts_timestamped.timestamps.text._map_source_words_to_chunks",
-            side_effect=ValueError("forced robust failure"),
-        ),
-        patch("pocket_tts_timestamped.timestamps.text.logger.warning") as warning,
-    ):
-        chunks = list(
-            _iter_timestamp_text_chunks(
-                "one missing three",
-                ["One different three."],
-                conditioner.tokenizer,
-                best_effort=True,
-            )
-        )
+def _distinct_tokenizers():
+    tokenizers = {}
+    for path in sorted(glob.glob(str(CONFIGS_DIR / "*.yaml"))):
+        lookup_table = load_config(path).flow_lm.lookup_table
+        key = (lookup_table.tokenizer_path, lookup_table.tokenizer)
+        tokenizers.setdefault(key, lookup_table)
+    return list(tokenizers.values())
 
-    assert [word.word_index for word in chunks[0].words] == [0, 2]
-    ignored = [unit for unit in chunks[0].units if unit.synthetic and not unit.is_word]
-    assert any(unit.text == "different" for unit in ignored)
-    warning.assert_called_once_with(
-        "Timestamp text mapping omitted %d source word(s); audio generation continues", 1
+
+@pytest.mark.parametrize(
+    "lookup_table", _distinct_tokenizers(), ids=lambda table: table.tokenizer_path
+)
+def test_every_config_tokenizer_decodes_chunks_that_track_back_to_the_input(lookup_table):
+    # Timestamps rely on the chunker's decoded chunks being the prepared text's characters.
+    tokenizer = build_tokenizer(
+        lookup_table.n_bins, lookup_table.tokenizer_path, lookup_table.tokenizer
     )
+    source_text = (
+        "«Ça va?», dit-il. He said “Stop.” Then left; A ﬁne result, 20℃ and №5! "
+        "Café naïve — ßtraße 中文 😀 text… Decimals 3.14, 1,000 and 822,95 €, done. "
+        "Mr. Smith met Dr. Jones at www.kyutai.org (quietly.) The end"
+    )
+    for max_tokens in (8, 20, 100):
+        for prompt in _prompts(tokenizer, source_text, max_tokens=max_tokens):
+            assert all(
+                origin is not None
+                for character, origin in zip(prompt.text, prompt.origins)
+                if character.isalnum()
+            )
