@@ -23,8 +23,9 @@ The fork differs from upstream in these deliberate ways:
 - The fork has its own version number and release tags (`pyproject.toml` `version`), independent
   of upstream's.
 - The fork's `.github/` directory has fork-only workflows (upstream sync, timestamp-head
-  evaluation), publishes under the fork's package name, and deliberately deleted some upstream
-  workflows (such as `rust-release.yml`). The normalization script does not touch `.github/`.
+  evaluation), publishes under the fork's package name, and adapts some upstream workflows (such
+  as `rust-release.yml`, which builds the fork's `pocket-tts-timestamped` binary for `timestamped-v*`
+  releases only). The normalization script does not touch `.github/`.
 
 ## State you are starting from
 

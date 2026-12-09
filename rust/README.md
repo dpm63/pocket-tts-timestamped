@@ -4,8 +4,11 @@ A port of the `pocket-tts-timestamped` CLI (`generate`, `serve`, `export-voice`)
 without Python, and a library with streaming word timestamps, built on the
 [xn-ptts](https://github.com/gradium-ai/xn-ptts) implementation of the model, through
 [a fork](https://github.com/gabrieldemarmiesse/xn-ptts/tree/pocket-tts-small-models) that adds what
-pocket-tts models need. Only source builds are provided, not prebuilt release artifacts. The
-crate's version is the Python package's.
+pocket-tts models need. The crate's version is the Python package's.
+
+Each [release](https://github.com/dpm63/pocket-tts-timestamped/releases) has prebuilt
+`pocket-tts-timestamped` binaries for Linux and macOS (x86 and ARM) and Windows (x86). To build
+it yourself instead:
 
 ```bash
 # From rust/: prepare the pinned, patched model dependency first.
@@ -25,7 +28,6 @@ not.
 - Runs on the CPU only (`--device cpu`), and `--quantize` uses xn's int8 weights.
 - `generate --timestamps-path words.json` also writes when each word starts and ends (see
   below), which the Python CLI does not.
-
 - `serve --reload` is accepted and ignored. The server answers `/`, `/health` and `/tts` as the
   Python one does, without FastAPI's `/docs`.
 - The noise is drawn from a different generator, so the audio differs sample by sample from the
