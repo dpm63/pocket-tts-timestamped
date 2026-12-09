@@ -347,6 +347,7 @@ def test_capture_uses_production_orchestration_and_trims_eos_frames(
     from collections.abc import Generator as EventGenerator
 
     from pocket_tts_timestamped import TTSModel
+    from pocket_tts_timestamped.models.tracked_text import TrackedText
     from pocket_tts_timestamped.models.tts_model import _PreparedTextChunk
     from pocket_tts_timestamped.timestamps import AudioChunk, TimestampEvent, TimestampTextChunk
     from scripts.timestamp_eval import capture
@@ -362,7 +363,7 @@ def test_capture_uses_production_orchestration_and_trims_eos_frames(
     ]
     stops: list[threading.Event | None] = []
     monkeypatch.setattr(
-        capture.model_module, "_iter_timestamp_text_chunks", lambda *args, **kwargs: iter(chunks)
+        capture.model_module, "build_timestamp_text_chunks", lambda *args, **kwargs: iter(chunks)
     )
 
     class Model:
@@ -380,8 +381,9 @@ def test_capture_uses_production_orchestration_and_trims_eos_frames(
             max_tokens: int | None,
             frames_after_eos: int | None,
             teacher_force_previous_chunk: bool = False,
+            track_origins: bool = False,
         ) -> list[_PreparedTextChunk]:
-            return [_PreparedTextChunk(chunk.text, 2) for chunk in chunks]
+            return [_PreparedTextChunk(TrackedText.source(chunk.text), 2) for chunk in chunks]
 
         def get_state_for_audio_prompt(self, voice: str) -> dict[str, Any]:
             return {}
