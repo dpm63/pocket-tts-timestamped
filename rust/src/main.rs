@@ -217,8 +217,13 @@ fn generate(args: GenerateArgs) -> Result<ExitCode> {
             "--checkpoint is not supported by this binary: training checkpoints (.pt) need the Python package"
         )
     }
-    if args.output_path == "-" && args.timestamps_path.as_deref() == Some("-") {
-        bail!("--output-path and --timestamps-path cannot both be stdout ('-')")
+    if let Some(timestamps_path) = &args.timestamps_path {
+        if args.output_path == "-" && timestamps_path == "-" {
+            bail!("--output-path and --timestamps-path cannot both be stdout ('-')")
+        }
+        if same_file_destination(&args.output_path, timestamps_path) {
+            bail!("--output-path and --timestamps-path cannot be the same file ({timestamps_path})")
+        }
     }
     if args.device != "cpu" {
         bail!(
@@ -266,8 +271,8 @@ fn generate_with<Q: CpuBackend>(
     let (sink, seekable) = audio::open_output(&args.output_path)?;
     let mut writer = audio::StreamingWavWriter::new(sink, model.sample_rate() as u32, seekable);
     writer.write_header_initial()?;
-    if let Some(timestamps_path) = &args.timestamps_path {
-        let mut words = Vec::new();
+    let mut words = Vec::new();
+    if args.timestamps_path.is_some() {
         model.generate_audio_with_timestamps_stream(
             &voice,
             text,
@@ -294,7 +299,6 @@ fn generate_with<Q: CpuBackend>(
                 Ok(())
             },
         )?;
-        write_timestamps(timestamps_path, &words)?;
     } else {
         let mut on_chunk = |pcm: &[f32]| -> Result<()> { Ok(writer.write_pcm(pcm)?) };
         model.generate_audio_stream(
@@ -306,8 +310,41 @@ fn generate_with<Q: CpuBackend>(
             &mut on_chunk,
         )?;
     }
+    // Finalize first so the audio is readable even if the timestamps cannot be written.
     writer.finalize()?;
+    if let Some(timestamps_path) = &args.timestamps_path {
+        write_timestamps(timestamps_path, &words)?;
+    }
     Ok(())
+}
+
+/// Whether the files `a` and `b` would be the same, '-' (stdout) being no file. Files that do not
+/// exist yet are compared through their canonical parent directory.
+fn same_file_destination(a: &str, b: &str) -> bool {
+    fn resolve(path: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(path);
+        if let Ok(path) = path.canonicalize() {
+            return Some(path);
+        }
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        Some(parent.canonicalize().ok()?.join(path.file_name()?))
+    }
+    if a == "-" || b == "-" {
+        return false;
+    }
+    let (Some(resolved_a), Some(resolved_b)) = (resolve(a), resolve(b)) else {
+        // An unresolvable path fails when opened anyway.
+        return a == b;
+    };
+    // The default filesystems of Windows and macOS ignore case.
+    if cfg!(any(windows, target_os = "macos")) {
+        resolved_a.to_string_lossy().to_lowercase() == resolved_b.to_string_lossy().to_lowercase()
+    } else {
+        resolved_a == resolved_b
+    }
 }
 
 /// A word of `--timestamps-path`, with the fields of the Python package's `WordTimestamp`.
