@@ -4,8 +4,6 @@
 // The errors are HTTP responses, built once per failed request.
 #![allow(clippy::result_large_err)]
 
-use crate::model::CpuBackend;
-use crate::model::{TtsModel, VoiceState};
 use anyhow::Result;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -13,6 +11,7 @@ use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use pocket_tts_timestamped::model::{CpuBackend, TtsModel, VoiceState};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,8 +88,8 @@ where
     VoiceState<Q>: Send + Sync,
 {
     let origin = app.model.origin.display_path();
-    let text = crate::defaults::get_default_text_for_language(Some(&origin));
-    Html(crate::config::INDEX_HTML.replace("DEFAULT_TEXT_PROMPT", text))
+    let text = pocket_tts_timestamped::defaults::get_default_text_for_language(Some(&origin));
+    Html(pocket_tts_timestamped::config::INDEX_HTML.replace("DEFAULT_TEXT_PROMPT", text))
 }
 
 async fn health() -> impl IntoResponse {
@@ -193,7 +192,7 @@ where
             let allowed = voice_url.starts_with("http://")
                 || voice_url.starts_with("https://")
                 || voice_url.starts_with("hf://")
-                || crate::defaults::is_predefined_voice(&voice_url);
+                || pocket_tts_timestamped::defaults::is_predefined_voice(&voice_url);
             if !allowed {
                 return Err(http_error(
                     StatusCode::BAD_REQUEST,
@@ -236,19 +235,22 @@ where
     std::thread::spawn(move || {
         let _guard = app.generation.lock().unwrap_or_else(|e| e.into_inner());
         let stop = AtomicBool::new(false);
-        let sink = crate::audio::Unseekable(ChannelWriter {
+        let sink = pocket_tts_timestamped::audio::Unseekable(ChannelWriter {
             tx: tx.clone(),
             stop: &stop,
         });
-        let mut writer =
-            crate::audio::StreamingWavWriter::new(sink, app.model.sample_rate() as u32, false);
+        let mut writer = pocket_tts_timestamped::audio::StreamingWavWriter::new(
+            sink,
+            app.model.sample_rate() as u32,
+            false,
+        );
         let result = (|| -> Result<()> {
             writer.write_header_initial()?;
             let mut on_chunk = |pcm: &[f32]| -> Result<()> { Ok(writer.write_pcm(pcm)?) };
             app.model.generate_audio_stream(
                 &voice,
                 &text,
-                crate::defaults::MAX_TOKEN_PER_CHUNK,
+                pocket_tts_timestamped::defaults::MAX_TOKEN_PER_CHUNK,
                 None,
                 &stop,
                 &mut on_chunk,

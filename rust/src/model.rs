@@ -6,6 +6,8 @@ use crate::config::{Config, FlowType, Origin};
 use crate::defaults;
 use crate::rng::NoiseRng;
 use crate::text::{TextOptions, prepare_text_prompt, split_into_best_sentences};
+use crate::timestamps::text::prepare_timestamped_prompts;
+use crate::timestamps::{TimestampEvent, TimestampedAudio, WordEvent, WordTimestamp};
 use crate::tokenizer::{SharedTokenizer, Tokenizer};
 use crate::weights::{SafetensorsFile, WeightFiles};
 use anyhow::{Context, Result, bail};
@@ -456,6 +458,105 @@ impl<Q: CpuBackend> TtsModel<Q> {
         Ok(())
     }
 
+    /// Port of `generate_audio_with_timestamps_stream`: generates the same audio as
+    /// `generate_audio_stream`, and reports when each word of `text_to_generate` starts and ends.
+    /// The events come in order, a word's start before the audio it starts in. Setting `stop`
+    /// ends the generation early. Fails when the config has no `timestamp_heads`.
+    pub fn generate_audio_with_timestamps_stream(
+        &self,
+        voice: &VoiceState<Q>,
+        text_to_generate: &str,
+        max_tokens: usize,
+        frames_after_eos: Option<usize>,
+        stop: &AtomicBool,
+        on_event: &mut (dyn FnMut(TimestampEvent<'_>) -> Result<()> + Send),
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.config.timestamp_heads.is_some(),
+            "Word timestamps are not supported by this model config because timestamp_heads is \
+             absent. Use generate_audio_stream for ordinary generation."
+        );
+        let frames_after_eos = frames_after_eos.or(self.config.model_recommended_frames_after_eos);
+        let prompts = prepare_timestamped_prompts(
+            self.tokenizer.as_ref(),
+            text_to_generate,
+            max_tokens,
+            &self.text_options,
+        )?;
+        let mut sink = EventSink {
+            on_event,
+            text: text_to_generate,
+            sample_rate: self.sample_rate() as f64,
+            samples: 0,
+            open_start: None,
+        };
+        for prompt in prompts {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let frames = frames_after_eos.unwrap_or(prompt.frames_after_eos_guess + 2);
+            // Word events count samples from the start of their request.
+            let request_start = sink.samples;
+            let sink = Mutex::new(&mut sink);
+            let on_chunk = &mut |pcm: &[f32]| sink.lock().unwrap().audio(pcm);
+            match prompt.layout {
+                Some(layout) => self.generate_tokens_timestamped(
+                    voice,
+                    &prompt.tokens,
+                    frames,
+                    stop,
+                    on_chunk,
+                    layout,
+                    &mut |event| sink.lock().unwrap().word(&event, request_start),
+                ),
+                None => {
+                    self.generate_prepared_tokens(voice, &prompt.tokens, frames, stop, on_chunk)
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    /// Port of `generate_audio_with_timestamps`: the audio of `generate_audio_with_timestamps_stream`
+    /// and its words, once the generation is over.
+    pub fn generate_audio_with_timestamps(
+        &self,
+        voice: &VoiceState<Q>,
+        text_to_generate: &str,
+        max_tokens: usize,
+        frames_after_eos: Option<usize>,
+    ) -> Result<TimestampedAudio> {
+        let mut result = TimestampedAudio::default();
+        self.generate_audio_with_timestamps_stream(
+            voice,
+            text_to_generate,
+            max_tokens,
+            frames_after_eos,
+            &AtomicBool::new(false),
+            &mut |event| {
+                match event {
+                    TimestampEvent::Audio { pcm, .. } => result.pcm.extend_from_slice(pcm),
+                    TimestampEvent::WordEnd {
+                        word,
+                        word_index,
+                        range,
+                        start_time,
+                        end_time,
+                    } => result.words.push(WordTimestamp {
+                        word: word.to_string(),
+                        word_index,
+                        range,
+                        start_time,
+                        end_time,
+                    }),
+                    TimestampEvent::WordStart { .. } => {}
+                }
+                Ok(())
+            },
+        )?;
+        Ok(result)
+    }
+
     fn generate_short_text(
         &self,
         voice: &VoiceState<Q>,
@@ -752,6 +853,55 @@ impl<Q: CpuBackend> TtsModel<Q> {
             }
         }
         Ok(total)
+    }
+}
+
+/// Turns the audio and word events of successive requests into `TimestampEvent`s on one timeline.
+struct EventSink<'a, 'e> {
+    on_event: &'e mut (dyn FnMut(TimestampEvent<'_>) -> Result<()> + Send),
+    text: &'a str,
+    sample_rate: f64,
+    /// The samples reported so far.
+    samples: usize,
+    /// When the open word started, in seconds.
+    open_start: Option<f64>,
+}
+
+impl EventSink<'_, '_> {
+    fn audio(&mut self, pcm: &[f32]) -> Result<()> {
+        let start_time = self.samples as f64 / self.sample_rate;
+        self.samples += pcm.len();
+        let end_time = self.samples as f64 / self.sample_rate;
+        (self.on_event)(TimestampEvent::Audio {
+            pcm,
+            start_time,
+            end_time,
+        })
+    }
+
+    fn word(&mut self, event: &WordEvent, request_start: usize) -> Result<()> {
+        let time = (request_start + event.sample_offset) as f64 / self.sample_rate;
+        let range = event.start..event.start + event.length;
+        let word = &self.text[range.clone()];
+        let word_index = usize::try_from(event.word_index)?;
+        if event.is_end {
+            let start_time = self.open_start.take().context("Word end without a start")?;
+            (self.on_event)(TimestampEvent::WordEnd {
+                word,
+                word_index,
+                range,
+                start_time,
+                end_time: time,
+            })
+        } else {
+            self.open_start = Some(time);
+            (self.on_event)(TimestampEvent::WordStart {
+                word,
+                word_index,
+                range,
+                start_time: time,
+            })
+        }
     }
 }
 

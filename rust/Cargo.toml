@@ -1,16 +1,15 @@
 [package]
-name = "pocket-tts"
-# The upstream Pocket TTS release the Rust sources come from (see source.json), independent
-# of the Python package's version in ../pyproject.toml.
-version = "4.0.1"
+name = "pocket-tts-timestamped"
+# Kept in step with the Python package in ../pyproject.toml.
+version = "1.4.0"
 edition = "2024"
-description = "Kyutai's pocket-sized text-to-speech, as a standalone binary with the CLI of the Python package"
+description = "Kyutai's pocket-sized text-to-speech with word timestamps, as a library and a standalone binary with the CLI of the Python package"
 license = "MIT"
-repository = "https://github.com/kyutai-labs/pocket-tts"
+repository = "https://github.com/dpm63/pocket-tts-timestamped"
 publish = false
 
 [[bin]]
-name = "pocket-tts"
+name = "pocket-tts-timestamped"
 path = "src/main.rs"
 
 [features]
@@ -48,6 +47,8 @@ tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net"] }
 tokio-stream = "0.1"
 tower-http = { version = "0.6", features = ["cors"] }
+unicode-general-category = "1.1.0"
+unicode-normalization = "0.1.26"
 
 [profile.release]
 codegen-units = 1
