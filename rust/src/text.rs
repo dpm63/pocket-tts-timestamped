@@ -4,6 +4,7 @@
 //! The model is trained on single sentences, so long inputs are split on sentence boundaries and
 //! regrouped into chunks that fit `max_tokens`.
 
+use crate::tracked::TrackedText;
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, HashSet};
 
@@ -54,21 +55,15 @@ impl TextOptions {
     }
 }
 
-/// Python's `" ".join(text.split())`.
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Python's `re.sub(r"([.!?…])\s*[,;:]", r"\1", text)`: deleted quotes leave
 /// '"Hi?", she said' as 'Hi?, she said', which reads as a sentence end followed by a stray comma;
 /// keep the sentence mark only.
-fn drop_punctuation_after_sentence_end(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
+fn drop_punctuation_after_sentence_end(text: &TrackedText) -> TrackedText {
+    let chars = text.chars();
+    let mut keep = vec![true; chars.len()];
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        out.push(c);
         i += 1;
         if matches!(c, '.' | '!' | '?' | '\u{2026}') {
             let mut j = i;
@@ -76,34 +71,46 @@ fn drop_punctuation_after_sentence_end(text: &str) -> String {
                 j += 1;
             }
             if j < chars.len() && matches!(chars[j], ',' | ';' | ':') {
+                keep[i..=j].fill(false);
                 i = j + 1;
             }
         }
     }
-    out
+    let (chars, origins) = chars
+        .iter()
+        .zip(text.origins())
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|((c, o), _)| (*c, *o))
+        .unzip();
+    TrackedText::from_parts(chars, origins)
 }
 
 /// Returns the prepared text and a guess of the frames to generate after the end of speech.
 pub fn prepare_text_prompt(text: &str, options: &TextOptions) -> Result<(String, usize)> {
-    let mut text = text.trim().to_string();
+    let (prepared, frames_after_eos_guess) =
+        prepare_tracked_text_prompt(&TrackedText::source(text), options)?;
+    Ok((prepared.text(), frames_after_eos_guess))
+}
+
+/// `prepare_text_prompt`, keeping track of where each prepared character comes from.
+pub fn prepare_tracked_text_prompt(
+    text: &TrackedText,
+    options: &TextOptions,
+) -> Result<(TrackedText, usize)> {
+    let mut text = text.trim();
     if !options.replace_characters.is_empty() {
-        let translated: String = text
-            .chars()
-            .map(|c| match options.replace_characters.get(&c) {
-                Some(replacement) => replacement.clone(),
-                None => c.to_string(),
-            })
-            .collect();
-        text = drop_punctuation_after_sentence_end(&collapse_whitespace(&translated));
+        let translated = text.translate(&options.replace_characters);
+        text = drop_punctuation_after_sentence_end(&translated.collapse_whitespace());
     }
     if text.is_empty() {
         bail!("Text prompt cannot be empty")
     }
-    text = text.replace(['\n', '\r'], " ").replace("  ", " ");
+    text = text.replace_chars(&['\n', '\r'], ' ').replace("  ", " ");
     if options.remove_semicolons {
-        text = text.replace(';', ",");
+        text = text.replace(";", ",");
     }
-    let number_of_words = text.split_whitespace().count();
+    let number_of_words = text.text().split_whitespace().count();
     let frames_after_eos_guess = if number_of_words <= 4 { 3 } else { 1 };
 
     // Make sure it starts with an uppercase letter, after any opening quotes or brackets
@@ -111,12 +118,8 @@ pub fn prepare_text_prompt(text: &str, options: &TextOptions) -> Result<(String,
     // case; see the config's capitalize_first_letter.
     if options.capitalize_first_letter {
         let start = text.len() - text.trim_start_matches(|c| OPENERS.contains(c)).len();
-        let (openers, rest) = text.split_at(start);
-        let mut chars = rest.chars();
-        if let Some(first) = chars.next()
-            && !first.is_uppercase()
-        {
-            text = format!("{openers}{}{}", first.to_uppercase(), chars.as_str());
+        if text.chars().get(start).is_some_and(|c| !c.is_uppercase()) {
+            text = text.upper_at(start);
         }
     }
 
@@ -126,8 +129,8 @@ pub fn prepare_text_prompt(text: &str, options: &TextOptions) -> Result<(String,
 
     // The model does not perform well when there are very few tokens, so we can add empty spaces
     // at the beginning to increase the token count.
-    if options.pad_with_spaces_for_short_inputs && text.split_whitespace().count() < 5 {
-        text = format!("{}{text}", " ".repeat(8));
+    if options.pad_with_spaces_for_short_inputs && text.text().split_whitespace().count() < 5 {
+        text = TrackedText::inserted(&" ".repeat(8), None).concat(&text);
     }
 
     Ok((text, frames_after_eos_guess))
@@ -145,17 +148,20 @@ const OPENERS: &str = "\"'\u{201c}\u{2018}([\u{ab}";
 /// with one, possibly followed by closing quotes or brackets, is left alone. A trailing comma,
 /// colon or dash is replaced by a period. Anything else gets a period appended after the closing
 /// quote or bracket.
-fn ensure_terminal_punctuation(text: &str) -> String {
+fn ensure_terminal_punctuation(text: &TrackedText) -> TrackedText {
     let core = text.trim_end_matches(|c| CLOSERS.contains(c) || c == ' ');
-    let closers = text[core.len()..].trim();
+    let closers = text.slice(core.len()..text.len()).trim();
     match core.chars().last() {
-        None => text.to_string(),
-        Some(last) if TERMINAL_PUNCTUATION.contains(last) => text.to_string(),
-        Some(last) if WEAK_PUNCTUATION.contains(last) => {
-            let core = core.trim_end_matches(|c| WEAK_PUNCTUATION.contains(c) || c == ' ');
-            format!("{core}.{closers}")
+        None => text.clone(),
+        Some(&last) if TERMINAL_PUNCTUATION.contains(last) => text.clone(),
+        Some(&last) if WEAK_PUNCTUATION.contains(last) => {
+            // The period stands for the input's punctuation, so it is not an addition.
+            let period = TrackedText::inserted(".", *core.origins().last().unwrap());
+            core.trim_end_matches(|c| WEAK_PUNCTUATION.contains(c) || c == ' ')
+                .concat(&period)
+                .concat(&closers)
         }
-        Some(_) => format!("{text}."),
+        Some(_) => text.clone().concat(&TrackedText::inserted(".", None)),
     }
 }
 
@@ -368,6 +374,110 @@ pub fn split_into_best_sentences(
         }
     }
     Ok(chunks)
+}
+
+/// Tracks each chunk `split_into_best_sentences` made of `text_to_generate` back to it.
+///
+/// The chunks are decoded from the tokens of the prepared text, and the tokenizers of the configs
+/// decode losslessly, so a chunk is the prepared text's characters in order, its whitespace
+/// changed only where segments were joined. Characters a tokenizer decodes differently get no
+/// origin, so their words are not timed.
+pub fn track_chunks(
+    text_to_generate: &str,
+    chunks: &[String],
+    options: &TextOptions,
+) -> Result<Vec<TrackedText>> {
+    let (prepared, _) =
+        prepare_tracked_text_prompt(&TrackedText::source(text_to_generate), options)?;
+    let prepared = prepared.trim();
+    let mut position = 0;
+    Ok(chunks
+        .iter()
+        .map(|chunk| {
+            let (tracked, end) = anchor_chunk(&prepared, chunk, position);
+            position = end;
+            tracked
+        })
+        .collect())
+}
+
+/// Past a mismatch, how far ahead matching may resume, and how many characters must match then.
+const RESYNC_WINDOW: usize = 16;
+const RESYNC_LENGTH: usize = 3;
+
+/// Matches `chunk` against `prepared` from `position`; returns it tracked, and where it ends.
+///
+/// Whitespace may differ in length. Past a character that does not match, matching resumes at the
+/// nearest place where both texts agree again; the characters skipped have no origin.
+fn anchor_chunk(prepared: &TrackedText, chunk: &str, mut position: usize) -> (TrackedText, usize) {
+    let text = prepared.chars();
+    let chunk: Vec<char> = chunk.chars().collect();
+    while position < text.len() && text[position].is_whitespace() {
+        position += 1;
+    }
+    if text[position..].starts_with(&chunk) {
+        let end = position + chunk.len();
+        return (prepared.slice(position..end), end);
+    }
+
+    let mut origins = Vec::with_capacity(chunk.len());
+    let mut index = 0;
+    while index < chunk.len() {
+        if chunk[index].is_whitespace() {
+            if position < text.len() && text[position].is_whitespace() {
+                origins.push(prepared.origins()[position]);
+                position += 1;
+            } else {
+                origins.push(None);
+            }
+            index += 1;
+            continue;
+        }
+        while position < text.len() && text[position].is_whitespace() {
+            position += 1;
+        }
+        if position < text.len() && text[position] == chunk[index] {
+            origins.push(prepared.origins()[position]);
+            position += 1;
+            index += 1;
+            continue;
+        }
+        match resynchronize(&chunk, index, text, position) {
+            Some((chunk_skip, text_skip)) => {
+                origins.extend(std::iter::repeat_n(None, chunk_skip));
+                index += chunk_skip;
+                position += text_skip;
+            }
+            None => {
+                origins.extend(std::iter::repeat_n(None, chunk.len() - index));
+                break;
+            }
+        }
+    }
+    (TrackedText::from_parts(chunk, origins), position)
+}
+
+/// The fewest characters to skip in `chunk` and `text` for them to agree again.
+fn resynchronize(
+    chunk: &[char],
+    index: usize,
+    text: &[char],
+    position: usize,
+) -> Option<(usize, usize)> {
+    for distance in 1..=2 * RESYNC_WINDOW {
+        for chunk_skip in distance.saturating_sub(RESYNC_WINDOW)..=distance.min(RESYNC_WINDOW) {
+            let probe_start = index + chunk_skip;
+            if probe_start >= chunk.len() || chunk[probe_start].is_whitespace() {
+                continue;
+            }
+            let probe = &chunk[probe_start..chunk.len().min(probe_start + RESYNC_LENGTH)];
+            let text_start = position + distance - chunk_skip;
+            if text_start <= text.len() && text[text_start..].starts_with(probe) {
+                return Some((chunk_skip, distance - chunk_skip));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

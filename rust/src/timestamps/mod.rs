@@ -1,7 +1,54 @@
-//! Streaming monotone word alignment, ported from `pocket_tts_timestamped/timestamps/alignment.py`.
-//! All offsets are caller-owned text coordinates; times are source PCM samples, never wall time.
+//! Word timestamps: the events `TtsModel::generate_audio_with_timestamps_stream` reports, the
+//! layout of each prompt (`text`), and the streaming monotone word alignment, ported from
+//! `pocket_tts_timestamped/timestamps/alignment.py`. A `Layout`'s offsets are caller-owned text
+//! coordinates; its times are source PCM samples, never wall time.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+pub mod text;
+
+/// What `TtsModel::generate_audio_with_timestamps_stream` reports, in order. Times are in
+/// seconds from the start of the generated audio; a word's `range` is its byte range in the input
+/// text, and `word_index` its position among the input's words.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimestampEvent<'a> {
+    Audio {
+        pcm: &'a [f32],
+        start_time: f64,
+        end_time: f64,
+    },
+    /// Comes before the audio in which the word starts.
+    WordStart {
+        word: &'a str,
+        word_index: usize,
+        range: Range<usize>,
+        start_time: f64,
+    },
+    WordEnd {
+        word: &'a str,
+        word_index: usize,
+        range: Range<usize>,
+        start_time: f64,
+        end_time: f64,
+    },
+}
+
+/// A word and when it is spoken, as `TtsModel::generate_audio_with_timestamps` returns them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordTimestamp {
+    pub word: String,
+    pub word_index: usize,
+    pub range: Range<usize>,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimestampedAudio {
+    pub pcm: Vec<f32>,
+    pub words: Vec<WordTimestamp>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -73,7 +120,7 @@ pub fn calibrated_heads(
     shape: &crate::config::FlowLMTransformerConfig,
 ) -> Result<Option<Vec<crate::config::TimestampHead>>> {
     let entries: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../calibrations.json"))?;
+        serde_json::from_str(include_str!("../../calibrations.json"))?;
     for entry in entries {
         if entry["sha256"].as_str() == Some(sha)
             && entry["language"].as_str() == Some(language)

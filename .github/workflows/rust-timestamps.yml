@@ -4,15 +4,21 @@ on:
     paths:
       - 'rust/**'
       - 'pocket_tts_timestamped/timestamps/**'
+      # Mirrored by rust/src/text.rs and rust/src/tracked.rs, checked by check-layout-parity.py.
+      - 'pocket_tts_timestamped/models/text_chunking.py'
+      - 'pocket_tts_timestamped/models/tracked_text.py'
+      - 'pocket_tts_timestamped/modules/text_conditioner.py'
       - 'pocket_tts_timestamped/config/**'
       - 'pocket_tts_timestamped/static/index.html'
+      # The crate's version must be the Python package's.
+      - 'pyproject.toml'
       - '.github/workflows/rust-timestamps.yml'
 permissions:
   contents: read
 jobs:
   reference-parity:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: '1.96.0'
     steps:
@@ -20,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v4
         with:
           python-version: '3.12'
+      - name: Crate version matches the Python package
+        run: diff <(grep -m1 '^version = ' rust/Cargo.toml) <(grep -m1 '^version = ' pyproject.toml)
       - name: Install toolchain
         run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt
       - name: Prepare pinned dependency
@@ -28,9 +36,14 @@ jobs:
         run: cargo fmt --manifest-path rust/Cargo.toml -- --check
       - name: Rust library regressions
         run: cargo test --locked --release --manifest-path rust/Cargo.toml --lib
+      - name: Build the binary and examples
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml --all-targets
       - name: Dependency and diagnostic regressions
         run: python3 rust/test_prepare.py
       - name: Install CPU-only reference dependency
         run: python3 -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
       - name: Compare with the Python alignment
         run: python3 rust/check-parity.py
+      - uses: astral-sh/setup-uv@v7
+      - name: Compare with the Python text preparation and layout
+        run: uv run --python 3.12 python rust/check-layout-parity.py

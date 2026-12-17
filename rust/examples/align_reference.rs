@@ -1,6 +1,6 @@
 //! Runs fixtures produced by the Python implementation through the Rust aligner.
 use anyhow::{Context, Result, ensure};
-use pocket_tts::timestamps::{Alignment, Layout, WordEvent, is_voiced};
+use pocket_tts_timestamped::timestamps::{Alignment, Layout, WordEvent, is_voiced};
 use serde::Deserialize;
 #[derive(Deserialize)]
 struct Frame {
