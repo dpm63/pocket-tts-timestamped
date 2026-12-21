@@ -27,7 +27,12 @@ def audio_read(filepath: str | Path) -> tuple[torch.Tensor, int]:
 
     if filepath.suffix.lower() == ".wav":
         # Use built-in wave module for WAV files
-        with wave.open(str(filepath), "rb") as wav_file:
+        try:
+            wav_file = wave.open(str(filepath), "rb")  # noqa: SIM115  -- closed by the `with` below
+        except wave.Error:
+            # wave only opens PCM: not float or mu-law, nor WAVE_FORMAT_EXTENSIBLE before 3.12.
+            return _audio_read_with_soundfile(filepath)
+        with wav_file:
             sample_rate = wav_file.getframerate()
             n_channels = wav_file.getnchannels()
             sample_width = wav_file.getsampwidth()
@@ -90,7 +95,9 @@ class StreamingWAVWriter:
 
     def write_pcm_data(self, audio_chunk: torch.Tensor):
         """Write PCM data using wave module."""
-        # Convert to int16 PCM bytes
+        # Half precision rounds 32767 up to 32768, so positive peaks wrap to -32768.
+        if audio_chunk.dtype in (torch.float16, torch.bfloat16):
+            audio_chunk = audio_chunk.float()
         chunk_int16 = (audio_chunk.clamp(-1, 1) * 32767).short()
         chunk_bytes = chunk_int16.detach().cpu().numpy().tobytes()
 
