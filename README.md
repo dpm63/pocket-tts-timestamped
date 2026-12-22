@@ -2,14 +2,6 @@
 
 Fork of [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) that adds word-level timestamps for streaming and non-streaming generation.
 
-## Rust word timestamps
-
-The Rust library in `rust/` ports streaming word alignment onto the Pocket TTS
-**4.0.1** synthesis sources. See
-[build instructions, API contract and verification](rust/README.md#word-timestamps).
-Its version is separate from the Python package's; the Rust CLI does not yet
-expose a timestamp option.
-
 ## Quick start
 
 ### Installation
@@ -90,6 +82,31 @@ All official Pocket TTS checkpoints are supported, but accuracy differs between 
 | Portuguese 24L | L17H13+L18H1+L20H12 | 14,673 | 0.089% | 4,696 | 71.98 ms |
 | Spanish | L3H9+L4H2+L4H5+L3H10 | 14,769 | 0.027% | 4,827 | 66.10 ms |
 | Spanish 24L | L17H13+L17H11+L18H1 | 14,756 | 0.054% | 4,783 | 66.92 ms |
+
+### Word timestamps in Rust
+
+The Rust port in [`rust/`](rust/) supports word timestamps too, both as a library and from its command line.
+You can find the binaries on the [releases](https://github.com/dpm63/pocket-tts-timestamped/releases) page.
+
+```bash
+cd rust
+python3 prepare.py
+cargo build --release
+./target/release/pocket-tts-timestamped generate --text "Hello world." --timestamps-path words.json
+```
+
+`words.json` lists each word with its start and end time, in seconds:
+
+```json
+[
+  { "word": "Hello", "word_index": 0, "start_time": 0.16, "end_time": 0.48 },
+  { "word": "world", "word_index": 1, "start_time": 0.48, "end_time": 0.8 }
+]
+```
+
+In Rust code, `TtsModel::generate_audio_with_timestamps` and
+`generate_audio_with_timestamps_stream` work like the Python methods above. See
+[rust/README.md](rust/README.md#word-timestamps) for more details.
 
 # About Pocket TTS
 
@@ -207,7 +224,7 @@ Processing an audio file (e.g., a .wav or .mp3) for voice cloning is relatively 
 
 ### Standalone binaries, without Python
 
-Each [release](https://github.com/kyutai-labs/pocket-tts/releases) comes with a `pocket-tts` binary for Linux and macOS (x86 and ARM) and Windows (x86), which needs neither Python nor PyTorch. It has the same commands and options as the Python CLI, reads the same configs (community models included), voices and exported voice files, and shares the Hugging Face cache with it:
+Each [release](https://github.com/dpm63/pocket-tts-timestamped/releases) comes with a `pocket-tts-timestamped` binary for Linux and macOS (x86 and ARM) and Windows (x86), which needs neither Python nor PyTorch. It has the same commands and options as the Python CLI, reads the same configs (community models included), voices and exported voice files, and shares the Hugging Face cache with it:
 ```bash
 tar xzf pocket-tts-*-x86_64-unknown-linux-gnu.tar.gz
 ./pocket-tts-*/pocket-tts-timestamped generate --text "Hello world." --voice marius
