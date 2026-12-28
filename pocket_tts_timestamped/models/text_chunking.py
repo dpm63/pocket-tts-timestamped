@@ -43,10 +43,17 @@ def prepare_tracked_text_prompt(
     """`prepare_text_prompt`, keeping track of where each prepared character comes from."""
     text = text.strip()
     if replace_characters:
-        text = text.translate(str.maketrans(replace_characters)).collapse_whitespace()
+        table = str.maketrans(replace_characters)
         # Deleted quotes leave '"Hi?", she said' as 'Hi?, she said', which reads as a sentence end
-        # followed by a stray comma; keep the sentence mark only.
-        text = text.sub_with_group(_SENTENCE_MARK_THEN_WEAK_PUNCTUATION, 1)
+        # followed by a stray comma; keep the sentence mark only. A comma written right after a
+        # period belongs to an abbreviation ("5 p.m., and"): tidy each side of it on its own.
+        bounds = [0, *(m.start() for m in _PERIOD_THEN_WEAK_PUNCTUATION.finditer(text.text))]
+        bounds.append(len(text))
+        parts = [
+            text[start:end].translate(table).sub_with_group(_SENTENCE_MARK_THEN_WEAK_PUNCTUATION, 1)
+            for start, end in zip(bounds, bounds[1:])
+        ]
+        text = TrackedText.join(parts).collapse_whitespace()
     if text.text == "":
         raise ValueError("Text prompt cannot be empty")
     text = text.replace("\n", " ").replace("\r", " ").replace("  ", " ")
@@ -78,6 +85,7 @@ def prepare_tracked_text_prompt(
 
 
 _SENTENCE_MARK_THEN_WEAK_PUNCTUATION = re.compile(r"([.!?\u2026])\s*[,;:]")
+_PERIOD_THEN_WEAK_PUNCTUATION = re.compile(r"(?<=\.)(?=[,;:])")
 _TERMINAL_PUNCTUATION = ".!?\u2026"
 # A segment ending on a decimal number, as in "... a fee of $822.95,", "... is 3.14." or, with a
 # decimal comma, "... de 822,95 €,"
@@ -94,8 +102,8 @@ def _ensure_terminal_punctuation(text: TrackedText) -> TrackedText:
     or an exclamation mark. Without one, the last word is often mispronounced
     or repeated. Text that already ends with one, possibly followed by closing
     quotes or brackets, is left alone. A trailing comma, colon or dash is
-    replaced by a period. Anything else gets a period appended after the
-    closing quote or bracket.
+    replaced by a period, unless it follows a sentence mark already ("5 p.m.,").
+    Anything else gets a period appended after the closing quote or bracket.
     """
     core = text.rstrip(_CLOSERS + " ")
     closers = text[len(core) :].strip()
@@ -104,7 +112,10 @@ def _ensure_terminal_punctuation(text: TrackedText) -> TrackedText:
     if core.text[-1] in _WEAK_PUNCTUATION:
         # The period stands for the input's punctuation, so it is not an addition.
         period = TrackedText.inserted(".", core.origins[-1])
-        return core.rstrip(_WEAK_PUNCTUATION + " ") + period + closers
+        core = core.rstrip(_WEAK_PUNCTUATION + " ")
+        if core.text.rstrip(_CLOSERS).endswith(tuple(_TERMINAL_PUNCTUATION)):
+            return core + closers
+        return core + period + closers
     return text + TrackedText.inserted(".")
 
 
@@ -140,10 +151,14 @@ _MAX_CLOSER_TOKENS = 8
 _CLOSERS_OR_PARTIAL = _CLOSERS + "\ufffd"
 
 
-def _skip_closers(list_of_tokens: list[int], segment_start_idx: int, tokenizer: Tokenizer) -> int:
+def _skip_closers(
+    list_of_tokens: list[int], segment_start_idx: int, tokenizer: Tokenizer
+) -> int | None:
     """Return where the segment starting at segment_start_idx should really start: after the
     closing quotes and brackets that directly follow the punctuation, as in "“Stop.”" or
     "(quietly.)", so that they stay with their sentence instead of starting the next segment.
+    Return None when a comma, semicolon or colon comes next without a space, as in "5 p.m., and"
+    or "“Really?”, and": the sentence goes on, so no segment starts here.
 
     A closer like the curly quote is made of byte tokens that decode to U+FFFD on their own, so
     the tokens are decoded together with the punctuation and the start only moves past complete
@@ -155,6 +170,8 @@ def _skip_closers(list_of_tokens: list[int], segment_start_idx: int, tokenizer: 
     for end in range(segment_start_idx + 1, stop + 1):
         window = tokenizer.decode(list_of_tokens[segment_start_idx - 1 : end])
         after = window[len(punctuation) :]
+        if after.lstrip(_CLOSERS).startswith((",", ";", ":")):
+            return None
         if not after or any(c not in _CLOSERS_OR_PARTIAL for c in after):
             break
         if "\ufffd" not in after:
@@ -190,7 +207,7 @@ def _find_boundary_indices(
                     previous_was_boundary = False
                     continue
                 start = idx if tokenizer is None else _skip_closers(list_of_tokens, idx, tokenizer)
-                if start < len(list_of_tokens):
+                if start is not None and start < len(list_of_tokens):
                     indices.append(start)
             previous_was_boundary = False
     indices.append(len(list_of_tokens))
