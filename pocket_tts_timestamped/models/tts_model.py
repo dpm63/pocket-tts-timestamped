@@ -1259,7 +1259,7 @@ class TTSModel(nn.Module):
         decoder_thread.start()
 
         # Generate latents and add them to queue (decoder processes them in parallel)
-        self._generate(
+        generation_thread = self._generate(
             model_state=model_state,
             prepared=prepared,
             max_gen_len=max_gen_len,
@@ -1273,25 +1273,30 @@ class TTSModel(nn.Module):
 
         # Stream audio chunks as they become available
         total_generated_samples = 0
-        while True:
-            result = result_queue.get()
-            if result[0] == "chunk":
-                # Audio chunk available immediately for streaming/playback
-                audio_chunk = result[1]
-                total_generated_samples += audio_chunk.shape[-1]
-                yield audio_chunk[0, 0]  # Remove batch, channel
-            elif result[0] == "done":
-                # Generation complete
-                break
-            elif result[0] == "error":
-                # Wait for decoder thread to finish cleanly before propagating error
-                with display_execution_time("Waiting for mimi decoder to finish"):
-                    decoder_thread.join()
-                # Propagate error
-                raise result[1]
-
-        # Wait for decoder thread to finish cleanly
-        with display_execution_time("Waiting for mimi decoder to finish"):
+        finished = False
+        try:
+            while True:
+                result = result_queue.get()
+                if result[0] == "chunk":
+                    # Audio chunk available immediately for streaming/playback
+                    audio_chunk = result[1]
+                    total_generated_samples += audio_chunk.shape[-1]
+                    yield audio_chunk[0, 0]  # Remove batch, channel
+                elif result[0] == "done":
+                    # Generation complete
+                    finished = True
+                    break
+                elif result[0] == "error":
+                    # Propagate error (the finally below waits for both threads)
+                    raise result[1]
+        finally:
+            # Also runs when the consumer stops iterating early (generator closed): stop the
+            # generation instead of finishing it for nobody, and wait for the model to be free.
+            # A normal chunk completion must leave the shared stop event alone: the next chunk
+            # of the same text runs with the same event.
+            if not finished:
+                stop.set()
+            generation_thread.join()
             decoder_thread.join()
 
         # Print timing information
@@ -1469,6 +1474,7 @@ class TTSModel(nn.Module):
                 - Path: Local file path to audio file (or .safetensors)
                 - str: URL to download audio file (or .safetensors) from
                 - torch.Tensor: Pre-loaded audio tensor with shape [channels, samples]
+                  at the model's sample rate
             truncate: Whether to truncate long audio prompts to 30 seconds.
                 Helps prevent memory issues with very long inputs. Defaults to False.
 
@@ -1505,7 +1511,7 @@ class TTSModel(nn.Module):
             ```
 
         Note:
-            - Audio is automatically resampled to the model's sample rate (24kHz)
+            - Audio files are automatically resampled to the model's sample rate
             - The audio is encoded using the Mimi compression model and projected
               to the flow model's latent space
             - Processing time is logged for performance monitoring
@@ -1555,20 +1561,23 @@ class TTSModel(nn.Module):
         if isinstance(audio_conditioning, str):
             audio_conditioning = download_if_necessary(audio_conditioning)
 
+        sample_rate = self.config.mimi.sample_rate
         if isinstance(audio_conditioning, Path):
-            audio, conditioning_sample_rate = audio_read(audio_conditioning)
+            audio_conditioning, conditioning_sample_rate = audio_read(audio_conditioning)
+        else:
+            conditioning_sample_rate = sample_rate
 
-            if truncate:
-                max_samples = int(30 * conditioning_sample_rate)  # 30 seconds of audio
-                if audio.shape[-1] > max_samples:
-                    audio = audio[..., :max_samples]
-                    logger.info(f"Audio truncated to first 30 seconds ({max_samples} samples)")
+        max_samples = 30 * conditioning_sample_rate
+        if truncate and audio_conditioning.shape[-1] > max_samples:
+            audio_conditioning = audio_conditioning[..., :max_samples]
+            logger.info(f"Audio truncated to first 30 seconds ({max_samples} samples)")
 
+        if conditioning_sample_rate != sample_rate:
             audio_conditioning = convert_audio(
-                audio, conditioning_sample_rate, self.config.mimi.sample_rate, 1
+                audio_conditioning, conditioning_sample_rate, sample_rate, 1
             )
 
-        audio_conditioning = end_on_pause(audio_conditioning, self.config.mimi.sample_rate)
+        audio_conditioning = end_on_pause(audio_conditioning, sample_rate)
         with display_execution_time("Encoding audio prompt"):
             prompt = self._encode_audio(audio_conditioning.unsqueeze(0).to(self.device))
 

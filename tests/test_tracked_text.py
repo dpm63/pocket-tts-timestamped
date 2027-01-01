@@ -88,3 +88,25 @@ def test_a_chunk_that_does_not_match_loses_only_the_differing_characters() -> No
     assert tracked[0].origins == (0, 1, 2, 3)
     assert tracked[1].origins == (None, None, None, 8)
     assert tracked[2].origins == tuple(range(10, 16))
+
+
+@pytest.mark.parametrize(
+    ("text", "replace_characters"),
+    [
+        ("we left at 5 p.m.,", None),
+        ("“really?”,", None),
+        ("“We left at 5 p.m., sir.”, he said.", {c: "" for c in '"“”'}),
+        ("Acme Inc.; Foo Inc.: both.", {"’": "'"}),
+        ("It is done. — He left.", {"—": ","}),
+    ],
+)
+def test_text_after_a_sentence_mark_keeps_its_origins(
+    text: str, replace_characters: dict[str, str] | None
+) -> None:
+    """The comma after "p.m." is kept, or dropped with nothing added in its place."""
+    prepared, _ = prepare_tracked_text_prompt(
+        TrackedText.source(text), False, False, replace_characters=replace_characters
+    )
+    for c, origin in _pairs(prepared):
+        assert origin is not None, f"{c!r} has no origin in {text!r}"
+        assert c.upper() == text[origin].upper() or c == " "
